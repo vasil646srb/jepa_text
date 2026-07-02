@@ -1,3 +1,5 @@
+[![HF Model](https://img.shields.io/badge/%F0%9F%A4%97%20HuggingFace-Model-yellow)](https://huggingface.co/vasil646/jepa_text)
+
 # Text-JEPA: Streaming Self-Supervised Learning
 
 Модульная реализация **Text-JEPA** (Joint Embedding Predictive Architecture) для обучения семантических эмбеддингов. Поддерживает **NVIDIA GPU** (CUDA) и **CPU** (AVX2/FMA) с автоматическим определением устройства. Использует **Streaming Pipeline** для обучения на сотнях гигабайт данных при минимальных требованиях к дисковому пространству.
