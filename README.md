@@ -1,192 +1,108 @@
-# ✨ Text-JEPA - Исправленная версия
+# Text-JEPA: Streaming Self-Supervised Learning
 
-Все файлы исправлены и оптимизированы. Основные баги устранены.
+Модульная реализация **Text-JEPA** (Joint Embedding Predictive Architecture) для обучения семантических эмбеддингов. Поддерживает **NVIDIA GPU** (CUDA) и **CPU** (AVX2/FMA) с автоматическим определением устройства. Использует **Streaming Pipeline** для обучения на сотнях гигабайт данных при минимальных требованиях к дисковому пространству.
 
-## 📦 Исправленные модули
+## 🚀 Ключевые особенности
 
-```
-✅ config.py       (169 строк) - Добавлена валидация всех параметров
-✅ dataset.py      (66 строк)  - Исправлен поиск shard с bisect O(log N)
-✅ losses.py       (108 строк) - Улучшена mask generation, гарантия min_size
-✅ models.py       (198 строк) - Добавлена валидация размерностей
-✅ train.py        (356 строк) - Добавлена валидация конфига, улучшена обработка
-✅ precompute.py   (265 строк) - Улучшен OOM handling, логирование
-✅ test_jepa.py    (701 строк) - Исправлен импорт (критичный баг!)
-✅ main.py         (37 строк)  - Без изменений, уже хороший
-✅ run.sh          (38 строк)  - Без изменений, уже хороший
-```
+-   **GPU/CPU Auto-Detection**: Автоматически использует NVIDIA GPU если доступна, иначе оптимизируется под CPU (AVX2/FMA)
+-   **Streaming Architecture**: Скачивание → Инференс → Обучение → Удаление. Не требует хранения всего датасета
+-   **Modular Design**: Чистая архитектура (models, losses, dataset, config)
+-   **VICReg Loss**: Предотвращение коллапса представлений через variance/covariance регуляризацию
+-   **Auto-Resume**: Восстановление обучения с любого чекпоинта
+-   **7 Evaluation Tasks**: Парафразы, кластеризация, иерархия понятий и др.
 
-## 🔴 Критичные исправления
+## 📁 Структура проекта
 
-### 1. Dataset Indexing Bug
-**Файл:** `dataset.py:31-41`
-- **Было:** O(N) линейный поиск → может вернуть неправильный индекс
-- **Стало:** O(log N) bisect → 100% корректно
+    jepa_text/
+    ├── config.py              # Автоопределение GPU/CPU, гиперпараметры
+    ├── models.py              # TextJEPAEncoder, JEPAPredictor
+    ├── losses.py              # VICReg, EMA, генерация масок
+    ├── dataset.py             # ShardedEmbeddingsDataset (mmap)
+    ├── precompute.py          # Предвычисление BGE-эмбеддингов
+    ├── train_streaming.py     # Streaming обучение JEPA
+    ├── test_jepa.py           # 7 тестов качества эмбеддингов
+    ├── main.py                # Точка входа (классический режим)
+    ├── bge-small-en-v1.5-onnx-Q/  # Базовая ONNX модель (не в git)
+    ├── checkpoints/           # Веса модели (не в git)
+    └── shards/                # Временные шарды (не в git)
 
-### 2. Test Import Bug
-**Файл:** `test_jepa.py:17`
-- **Было:** `from train_jepa_unified import ...` → файл не существует
-- **Стало:** `from models import TextJEPAEncoder; from config import Config`
+## ⚙️ Установка
 
-### 3. Mask Generation Edge Case
-**Файл:** `losses.py:28-46`
-- **Было:** Может создавать блоки размером 0
-- **Стало:** Гарантирует `block_size >= min_block_size=3`
+### Требования
+-   Python 3.10+
+-   **GPU**: NVIDIA GPU с CUDA 11.8+ (рекомендуется)
+-   **CPU**: Поддержка AVX2 и FMA (lscpu | grep -E "avx2|fma")
 
-## 🟡 Важные улучшения
+### Настройка окружения
 
-### 4. Config Validation
-**Файл:** `config.py:116-175`
-```python
-config = Config()
-config.validate()  # Выбросит ошибку если параметры невалидны
-```
-Проверяет 20+ параметров перед обучением.
+    python3 -m venv .venv
+    source .venv/bin/activate
 
-### 5. Models Validation
-**Файл:** `models.py:17-25, 93-101`
-- Проверка `nhead % hidden_dim == 0`
-- Проверка `nhead % embed_dim == 0`
-- Граничные условия
+    # Для NVIDIA GPU (CUDA 12.x)
+    pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
 
-### 6. Train Validation
-**Файл:** `train.py:26-62`
-```python
-validate_config(config)  # Вызывается в начале train_jepa()
-```
+    # Или для CPU-only
+    # pip install torch numpy transformers onnxruntime pyarrow huggingface_hub
 
-## 🚀 Как начать
+    # Общие зависимости
+    pip install numpy transformers onnxruntime pyarrow huggingface_hub
 
-### 1. Замените файлы
-```bash
-cp -r /mnt/user-data/outputs/* /path/to/jepa_text/
-```
+### Проверка GPU
 
-### 2. Проверьте конфигурацию
-```python
-python3 -c "from config import Config; c = Config(); c.validate()"
-```
+    python -c "import torch; print(f'CUDA: {torch.cuda.is_available()}, Device: {torch.cuda.get_device_name(0) if torch.cuda.is_available() else \"N/A\"}')"
 
-### 3. Запустите
-```bash
-# Только precompute
-python3 main.py --precompute
+## 🏃 Использование
 
-# Только обучение (если embeddings уже есть)
-python3 main.py --train
+### Streaming Обучение
 
-# Всё вместе
-python3 main.py --all
+    # Автоопределение GPU/CPU происходит автоматически
+    python train_streaming.py \
+        --num-files 50 \
+        --examples-per-file 10000 \
+        --steps-per-shard 1000
 
-# С восстановлением из чекпоинта
-python3 main.py --train --resume ./checkpoints/jepa_model_50pct.pt
+    # Восстановление из чекпоинта
+    python train_streaming.py \
+        --num-files 50 \
+        --examples-per-file 10000 \
+        --steps-per-shard 1000 \
+        --resume ./checkpoints/jepa_shard_020.pt
 
-# Тесты
-python3 test_jepa.py
-```
+### Тестирование
 
-## 📊 Что исправлено в каждом файле
+    python test_jepa.py
 
-### config.py
-```diff
-+ def validate(self):
-+     """Валидирует все параметры конфигурации."""
-+     # 20+ проверок для надёжности
-```
+**7 тестов:** Парафразы · Белая ворона · Шум · Асимметричный поиск · Тонкие смыслы · Кластеризация · Иерархия
 
-### dataset.py
-```diff
-- shard_idx = 0
-- for i, offset in enumerate(self.offsets[1:]):
--     if idx < offset:
--         shard_idx = i
--         break
-+ import bisect
-+ shard_idx = bisect.bisect_right(self.offsets, idx) - 1
-```
+## 📊 Конфигурация
 
-### losses.py
-```diff
-+ def generate_multi_block_mask_gpu(
-+     ...,
-+     min_block_size=3
-+ ):
-+     block_sizes = torch.clamp(..., min=min_block_size)
-+     starts = torch.minimum(..., max_starts.long())
-```
+| Параметр | Значение | Описание |
+|----------|----------|----------|
+| embed_dim | 128 | Размерность выходных эмбеддингов |
+| hidden_dim | 256 | Внутренняя размерность трансформера |
+| num_layers | 2 | Слои Transformer Encoder |
+| batch_size | 256 | Увеличьте до 512-1024 на GPU |
+| learning_rate | 3e-4 | Cosine annealing с warmup |
+| ema_tau | 0.996 | EMA для target encoder |
 
-### models.py
-```diff
-+ # Валидация параметров
-+ if input_dim <= 0 or hidden_dim <= 0 or embed_dim <= 0:
-+     raise ValueError("Размерности должны быть > 0")
-+ if hidden_dim % nhead != 0:
-+     raise ValueError(f"nhead должен делить hidden_dim")
-```
+> 💡 **Совет для GPU:** При наличии видеокарты с 8+ GB VRAM увеличьте batch_size до 512 или 1024 в config.py для ускорения обучения в 3-5 раз.
 
-### train.py
-```diff
-+ def validate_config(config):
-+     """Валидирует параметры перед обучением."""
-+     errors = []
-+     # ... проверки
-```
+## 📈 Ожидаемая динамика
 
-### precompute.py
-```diff
-~ Улучшенный GC контроль
-~ Лучшее логирование
-~ Безопасность копирования данных
-```
+| Шаг | MSE | Var | Cov | Комментарий |
+|-----|-----|-----|-----|-------------|
+| 1K | 0.14 | 0.18 | 3.6 | Начало обучения |
+| 5K | 0.08 | 0.02 | 2.3 | Формирование семантики |
+| 10K | 0.07 | 0.01 | 1.7 | Стабильная конвергенция |
+| 50K | ~0.05 | ~0.01 | ~1.3 | Зрелая модель |
 
-### test_jepa.py
-```diff
-- from train_jepa_unified import TextJEPAEncoder, Config
-+ from models import TextJEPAEncoder
-+ from config import Config
-```
+## 📄 Лицензия
 
-## ✅ Проверка после замены файлов
+MIT License
 
-```bash
-# 1. Проверить импорты
-python3 -c "from config import Config; from models import TextJEPAEncoder; print('✅ Импорты OK')"
+## 🙏 Acknowledgments
 
-# 2. Валидировать конфиг
-python3 -c "from config import Config; c = Config(); c.validate(); print('✅ Конфиг OK')"
-
-# 3. Проверить dataset
-python3 -c "from dataset import ShardedEmbeddingsDataset; print('✅ Dataset OK')"
-
-# 4. Проверить losses
-python3 -c "from losses import generate_multi_block_mask_gpu; print('✅ Losses OK')"
-
-# 5. Проверить models
-python3 -c "from models import TextJEPAEncoder, JEPAPredictor; print('✅ Models OK')"
-```
-
-## 📈 Оценка качества
-
-| Метрика | До | После |
-|---------|-----|--------|
-| Критичные баги | 3 | 0 |
-| Валидация конфига | ❌ | ✅ |
-| Тесты работают | ❌ | ✅ |
-| Dataset correctness | ~95% | 100% |
-| Memory safety | ⚠️ | ✅ |
-| Code quality | 7/10 | 9/10 |
-
-## 🔗 Дополнительно
-
-- Подробное описание всех исправлений: **FIXES.md**
-- Дополнительные улучшения и рекомендации есть в комментариях в коде
-
-## ⚡ TL;DR
-
-**Исправлены:** dataset indexing, test imports, mask generation, config validation
-**Улучшены:** models, train, precompute  
-**Результат:** Код 100% работает, безопасен, хорошо валидирован
-
----
-
-*Все файлы готовы к использованию. Скопируйте в директорию проекта и запустите.*
+-   [BGE-Small-EN-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5) — базовая модель
+-   [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) — датасет
+-   [VICReg](https://arxiv.org/abs/2105.04906) — регуляризация
+-   [I-JEPA](https://arxiv.org/abs/2301.08243) — оригинальная архитектура
