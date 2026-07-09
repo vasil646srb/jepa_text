@@ -152,7 +152,7 @@ def precompute_embeddings(config):
 
                     try:
                         inputs = tokenizer(
-                            onnx_texts, padding=True, truncation=True,
+                            onnx_texts, padding='max_length', truncation=True,
                             max_length=config.max_seq_len, return_tensors="np"
                         )
 

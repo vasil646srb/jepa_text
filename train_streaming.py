@@ -119,11 +119,8 @@ def train_on_shard(shard_idx, context_encoder, target_encoder, predictor,
             global_step += 1
             continue
         
-        masked_positions = torch.zeros(batch_size, max_masked, dtype=torch.long, device=device)
-        for b in range(batch_size):
-            n = num_masked_per_seq[b].item()
-            if n > 0:
-                masked_positions[b, :n] = mask[b].nonzero(as_tuple=True)[0]
+        # Собираем masked позиции (векторизовано, без Python-цикла по батчу)
+        masked_positions = torch.argsort((~mask).long(), dim=1, stable=True)[:, :max_masked]
         
         valid_target_mask = torch.arange(max_masked, device=device).unsqueeze(0) < num_masked_per_seq.unsqueeze(1)
         predicted_tokens = predictor(context_tokens, masked_positions, key_padding_mask)
@@ -205,8 +202,12 @@ def streaming_train(config):
     print(f"📊 Примеров с каждого файла: {config.examples_per_file}")
     print(f"🔄 Шагов обучения на шард: {config.steps_per_shard}")
     
-    device = torch.device("cpu")
-    print(f"💻 Устройство: CPU ({torch.get_num_threads()} потоков)")
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+        print(f"💻 Устройство: GPU ({torch.cuda.get_device_name(0)})")
+    else:
+        device = torch.device("cpu")
+        print(f"💻 Устройство: CPU ({torch.get_num_threads()} потоков)")
     
     # Создаем директории
     shards_dir = Path(config.shards_dir)
@@ -350,7 +351,7 @@ def streaming_train(config):
                     
                     try:
                         inputs = tokenizer(
-                            onnx_texts, padding=True, truncation=True,
+                            onnx_texts, padding='max_length', truncation=True,
                             max_length=config.max_seq_len, return_tensors="np"
                         )
                         
