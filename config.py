@@ -20,7 +20,7 @@ NUM_CORES = multiprocessing.cpu_count()
 
 if DEVICE.type == "cuda":
     print(f"🔥 Обнаружена GPU: {torch.cuda.get_device_name(0)}")
-    print(f"   VRAM: {torch.cuda.get_device_properties(0).total_mem / 1e9:.1f} GB")
+    print(f"   VRAM: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB")
     # На GPU используем medium для Tensor Cores
     torch.set_float32_matmul_precision('medium')
 else:
