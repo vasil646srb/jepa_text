@@ -1,0 +1,23 @@
+# Виртуальное окружение
+.venv/
+venv/
+
+# Кэши и временные файлы
+__pycache__/
+*.pyc
+tmp_jepa/
+shards/
+
+# Чекпоинты (слишком тяжелые для GitHub)
+checkpoints/*.pt
+
+# Данные и модели
+bge-small-en-v1.5-onnx-Q/
+*.npy
+*.parquet
+
+# IDE и системные файлы
+.vscode/
+.idea/
+.DS_Store
+.goutputstream-*
