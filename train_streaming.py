@@ -119,7 +119,7 @@ def create_onnx_session(model_path):
 def compute_embeddings_batch(session, expected_inputs, tokenizer, texts, max_length=64):
     """Вычисляет BGE-эмбеддинги для батча текстов."""
     inputs = tokenizer(
-        texts, padding='max_length', truncation=True,
+        texts, padding=True, truncation=True,
         max_length=max_length, return_tensors="np"
     )
     
@@ -358,7 +358,7 @@ def streaming_train(config, num_files, examples_per_file, steps_per_shard, resum
     ).to(DEVICE)
     
     predictor = JEPAPredictor(
-        config.embed_dim, config.max_seq_len, config.hidden_dim, config.nhead
+        config.embed_dim, config.hidden_dim, config.num_layers, config.nhead
     ).to(DEVICE)
     
     target_encoder = TextJEPAEncoder(
