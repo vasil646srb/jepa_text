@@ -1,6 +1,6 @@
 """
 📤 Загрузка весов Text-JEPA на HuggingFace Hub
-Репозиторий: https://huggingface.co/vasil646/jepa_text
+Репозиторий: https://huggingface.co/vasil646srb/jepa_text
 """
 import os
 import sys
@@ -10,7 +10,7 @@ from huggingface_hub import HfApi, upload_folder, upload_file
 # ==========================================
 # НАСТРОЙКИ
 # ==========================================
-REPO_ID = "vasil646/jepa_text"
+REPO_ID = os.environ.get("JEPA_HF_REPO", "vasil646srb/jepa_text")
 CHECKPOINTS_DIR = "./checkpoints"
 MODEL_DIR = "./bge-small-en-v1.5-onnx-Q"
 PRIVATE = False  # True если хочешь приватный репозиторий

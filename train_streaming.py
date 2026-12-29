@@ -2,7 +2,6 @@ import os
 import sys
 import time
 import gc
-import shutil
 import numpy as np
 import pyarrow.parquet as pq
 import onnxruntime as ort
@@ -17,7 +16,30 @@ from huggingface_hub import hf_hub_download, HfApi
 
 from models import TextJEPAEncoder, JEPAPredictor
 from losses import variance_loss, covariance_loss, update_ema, generate_multi_block_mask_gpu
-from config import Config, NUM_CORES
+from config import Config, NUM_CORES, print_env_info
+
+
+def _onnx_providers():
+    if (
+        os.environ.get("JEPA_ONNX_GPU", "0") == "1"
+        and "CUDAExecutionProvider" in ort.get_available_providers()
+    ):
+        try:
+            if hasattr(ort, "preload_dlls"):
+                ort.preload_dlls()
+        except Exception:
+            pass
+        return [
+            ("CUDAExecutionProvider", {
+                "device_id": int(os.environ.get("JEPA_ONNX_DEVICE_ID", "0"))
+            }),
+            "CPUExecutionProvider",
+        ]
+    return ["CPUExecutionProvider"]
+
+
+def ema_tau_at(step, warmup, lo, hi):
+    return lo + (hi - lo) * step / max(1, warmup) if step < warmup else hi
 
 
 class SingleShardDataset(Dataset):
@@ -56,8 +78,10 @@ def format_time(seconds):
 
 def train_on_shard(shard_idx, context_encoder, target_encoder, predictor, 
                    optimizer, scheduler, mask_token, config, device, 
-                   steps_per_shard, global_step):
+                   steps_per_shard, global_step, scaler):
     """Обучение на одном шарде"""
+    if device.type == "cuda":
+        torch.cuda.set_device(device)
     
     emb_file = Path(config.shards_dir) / f"embeddings_{shard_idx:03d}.npy"
     mask_file = Path(config.shards_dir) / f"masks_{shard_idx:03d}.npy"
@@ -84,6 +108,7 @@ def train_on_shard(shard_idx, context_encoder, target_encoder, predictor,
     avg_step_time, alpha = 0.0, 0.05
     steps_done = 0
     data_iterator = iter(dataloader)
+    params = list(context_encoder.parameters()) + list(predictor.parameters()) + [mask_token]
     
     print(f"🎯 Обучение на шарде {shard_idx}: {steps_per_shard} шагов")
     print("-" * 60)
@@ -108,9 +133,10 @@ def train_on_shard(shard_idx, context_encoder, target_encoder, predictor,
         x_context = torch.where(mask.unsqueeze(-1), mask_token, x.clone())
         
         optimizer.zero_grad()
-        with torch.no_grad():
+        with torch.no_grad(), torch.autocast(device.type, enabled=scaler.is_enabled()):
             target_tokens, _ = target_encoder(x, key_padding_mask)
-        context_tokens, context_pooled = context_encoder(x_context, key_padding_mask)
+        with torch.autocast(device.type, enabled=scaler.is_enabled()):
+            context_tokens, context_pooled = context_encoder(x_context, key_padding_mask)
         
         num_masked_per_seq = mask.sum(dim=1)
         max_masked = num_masked_per_seq.max().item()
@@ -123,7 +149,8 @@ def train_on_shard(shard_idx, context_encoder, target_encoder, predictor,
         masked_positions = torch.argsort((~mask).long(), dim=1, stable=True)[:, :max_masked]
         
         valid_target_mask = torch.arange(max_masked, device=device).unsqueeze(0) < num_masked_per_seq.unsqueeze(1)
-        predicted_tokens = predictor(context_tokens, masked_positions, key_padding_mask)
+        with torch.autocast(device.type, enabled=scaler.is_enabled()):
+            predicted_tokens = predictor(context_tokens, masked_positions, key_padding_mask)
         target_masked = torch.gather(
             target_tokens, 1, 
             masked_positions.unsqueeze(-1).expand(-1, -1, config.embed_dim)
@@ -137,18 +164,23 @@ def train_on_shard(shard_idx, context_encoder, target_encoder, predictor,
             global_step += 1
             continue
         
-        mse = F.mse_loss(pred_valid, target_valid)
+        mse = F.mse_loss(pred_valid.float(), target_valid.float())
         var_l = variance_loss(context_pooled, gamma=config.vicreg_gamma) + variance_loss(pred_valid, gamma=config.vicreg_gamma)
         cov_l = covariance_loss(context_pooled) + covariance_loss(pred_valid)
         
         loss = (config.mse_weight * mse) + (config.var_weight * var_l) + (config.cov_weight * cov_l)
-        loss.backward()
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
         
-        params = list(context_encoder.parameters()) + list(predictor.parameters()) + [mask_token]
         grad_norm = torch.nn.utils.clip_grad_norm_(params, max_norm=config.max_grad_norm).item()
-        optimizer.step()
+        scaler.step(optimizer)
+        scaler.update()
         scheduler.step()
-        update_ema(context_encoder, target_encoder, tau=config.ema_tau)
+        tau = ema_tau_at(
+            global_step, config.ema_warmup_steps,
+            config.ema_tau_min, config.ema_tau
+        )
+        update_ema(context_encoder, target_encoder, tau=tau)
         
         step_time = time.time() - step_start_time
         avg_step_time = avg_step_time * (1 - alpha) + step_time * alpha
@@ -174,7 +206,7 @@ def train_on_shard(shard_idx, context_encoder, target_encoder, predictor,
 
 
 def save_checkpoint(shard_idx, context_encoder, target_encoder, predictor, 
-                    optimizer, scheduler, mask_token, config, global_step):
+                    optimizer, scheduler, scaler, mask_token, config, global_step):
     """Сохранение чекпоинта"""
     os.makedirs(config.checkpoint_dir, exist_ok=True)
     ckpt_path = os.path.join(config.checkpoint_dir, f"jepa_shard_{shard_idx:03d}.pt")
@@ -187,6 +219,7 @@ def save_checkpoint(shard_idx, context_encoder, target_encoder, predictor,
         'predictor_state': predictor.state_dict(),
         'optimizer_state': optimizer.state_dict(),
         'scheduler_state': scheduler.state_dict(),
+        'scaler_state': scaler.state_dict(),
         'mask_token': mask_token.data,
     }, ckpt_path)
     print(f"\n💾 [ЧЕКПОИНТ] Шард {shard_idx} -> {ckpt_path}\n")
@@ -194,6 +227,8 @@ def save_checkpoint(shard_idx, context_encoder, target_encoder, predictor,
 
 def streaming_train(config):
     """Основной цикл streaming-обучения"""
+    torch.manual_seed(config.seed)
+    np.random.seed(config.seed)
     
     print("=" * 70)
     print("🚀 STREAMING ОБУЧЕНИЕ Text-JEPA")
@@ -202,11 +237,12 @@ def streaming_train(config):
     print(f"📊 Примеров с каждого файла: {config.examples_per_file}")
     print(f"🔄 Шагов обучения на шард: {config.steps_per_shard}")
     
-    if torch.cuda.is_available():
-        device = torch.device("cuda")
-        print(f"💻 Устройство: GPU ({torch.cuda.get_device_name(0)})")
+    default_device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    device = torch.device(os.environ.get("JEPA_TRAIN_DEVICE", default_device))
+    if device.type == "cuda":
+        torch.cuda.set_device(device)
+        print(f"💻 Устройство: GPU ({torch.cuda.get_device_name(device)})")
     else:
-        device = torch.device("cpu")
         print(f"💻 Устройство: CPU ({torch.get_num_threads()} потоков)")
     
     # Создаем директории
@@ -232,6 +268,7 @@ def streaming_train(config):
     # Восстановление из чекпоинта
     start_shard = 0
     global_step = 1
+    ckpt = None
     
     if config.resume_checkpoint and os.path.exists(config.resume_checkpoint):
         print(f"🔄 Восстановление из {config.resume_checkpoint}")
@@ -241,7 +278,7 @@ def streaming_train(config):
         predictor.load_state_dict(ckpt['predictor_state'])
         mask_token.data = ckpt['mask_token'].to(device)
         start_shard = ckpt['shard_idx'] + 1
-        global_step = ckpt['global_step']
+        global_step = ckpt['global_step'] + 1
         print(f"   Продолжаем с шарда {start_shard}, шаг {global_step}")
     else:
         target_encoder.load_state_dict(context_encoder.state_dict())
@@ -252,17 +289,20 @@ def streaming_train(config):
     
     params = list(context_encoder.parameters()) + list(predictor.parameters()) + [mask_token]
     optimizer = optim.AdamW(params, lr=config.learning_rate, weight_decay=config.weight_decay)
+    scaler = torch.cuda.amp.GradScaler(
+        enabled=config.use_amp and device.type == "cuda"
+    )
     
-    if config.resume_checkpoint and os.path.exists(config.resume_checkpoint):
-        ckpt = torch.load(config.resume_checkpoint, map_location=device, weights_only=False)
+    if ckpt is not None:
         optimizer.load_state_dict(ckpt['optimizer_state'])
+        if 'scaler_state' in ckpt:
+            scaler.load_state_dict(ckpt['scaler_state'])
     
     # Подсчет общего числа шагов для scheduler
     total_steps = config.num_files_to_process * config.steps_per_shard
     scheduler = get_lr_scheduler(optimizer, config.warmup_steps, total_steps)
     
-    if config.resume_checkpoint and os.path.exists(config.resume_checkpoint):
-        ckpt = torch.load(config.resume_checkpoint, map_location=device, weights_only=False)
+    if ckpt is not None:
         if 'scheduler_state' in ckpt:
             scheduler.load_state_dict(ckpt['scheduler_state'])
     
@@ -279,7 +319,7 @@ def streaming_train(config):
     ort_session = ort.InferenceSession(
         os.path.join(config.model_path, onnx_files[0]),
         sess_options=sess_options,
-        providers=['CPUExecutionProvider']
+        providers=_onnx_providers()
     )
     expected_inputs = [inp.name for inp in ort_session.get_inputs()]
     
@@ -291,7 +331,7 @@ def streaming_train(config):
     config_path = config.dataset_config.replace("-", "/") if config.dataset_config else ""
     parquet_files = [
         f for f in all_files
-        if f.endswith('.parquet') and (config_path in f or 'sample/' in f)
+        if f.endswith('.parquet') and config_path in f
     ]
     parquet_files = sorted(parquet_files)[:config.num_files_to_process]
     
@@ -327,7 +367,7 @@ def streaming_train(config):
         emb_buffer = []
         mask_buffer = []
         file_processed = 0
-        onnx_batch_size = 32
+        onnx_batch_size = int(os.environ.get("JEPA_ONNX_BATCH", "32"))
         
         try:
             parquet_file = pq.ParquetFile(local_path)
@@ -410,13 +450,13 @@ def streaming_train(config):
             global_step = train_on_shard(
                 file_idx, context_encoder, target_encoder, predictor,
                 optimizer, scheduler, mask_token, config, device,
-                config.steps_per_shard, global_step
+                config.steps_per_shard, global_step, scaler
             )
             
             # 4. Сохранение чекпоинта
             save_checkpoint(
                 file_idx, context_encoder, target_encoder, predictor,
-                optimizer, scheduler, mask_token, config, global_step
+                optimizer, scheduler, scaler, mask_token, config, global_step
             )
             
             # 5. Удаление шарда
@@ -431,10 +471,6 @@ def streaming_train(config):
         if config.delete_parquet_after:
             try:
                 os.remove(local_path)
-                try:
-                    os.removedirs(os.path.dirname(local_path))
-                except:
-                    pass
                 print(f"   🗑  Parquet удален (освобождено {file_size_gb:.2f} GB)")
             except Exception as e:
                 print(f"   ⚠️  Не удалось удалить parquet: {e}")
@@ -444,7 +480,7 @@ def streaming_train(config):
     # Финальный чекпоинт
     save_checkpoint(
         len(parquet_files), context_encoder, target_encoder, predictor,
-        optimizer, scheduler, mask_token, config, global_step
+        optimizer, scheduler, scaler, mask_token, config, global_step
     )
     
     print("\n" + "="*70)
@@ -461,6 +497,7 @@ def main():
     parser.add_argument("--resume", type=str, default=None, help="Путь к чекпоинту для восстановления")
     args = parser.parse_args()
     
+    print_env_info()
     config = Config()
     config.num_files_to_process = args.num_files
     config.examples_per_file = args.examples_per_file

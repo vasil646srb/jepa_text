@@ -9,12 +9,14 @@ tmp_jepa/
 shards/
 
 # Чекпоинты (слишком тяжелые для GitHub)
-checkpoints/*.pt
+checkpoints/
 
 # Данные и модели
 bge-small-en-v1.5-onnx-Q/
+models/
 *.npy
 *.parquet
+*.log
 
 # IDE и системные файлы
 .vscode/

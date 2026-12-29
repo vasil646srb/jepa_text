@@ -2,7 +2,6 @@ import os
 import sys
 import time
 import gc
-import shutil
 import numpy as np
 import pyarrow.parquet as pq
 import onnxruntime as ort
@@ -11,6 +10,25 @@ from transformers import AutoTokenizer
 from huggingface_hub import hf_hub_download, HfApi
 
 from config import NUM_CORES
+
+
+def _onnx_providers():
+    if (
+        os.environ.get("JEPA_ONNX_GPU", "0") == "1"
+        and "CUDAExecutionProvider" in ort.get_available_providers()
+    ):
+        try:
+            if hasattr(ort, "preload_dlls"):
+                ort.preload_dlls()
+        except Exception:
+            pass
+        return [
+            ("CUDAExecutionProvider", {
+                "device_id": int(os.environ.get("JEPA_ONNX_DEVICE_ID", "0"))
+            }),
+            "CPUExecutionProvider",
+        ]
+    return ["CPUExecutionProvider"]
 
 
 def precompute_embeddings(config):
@@ -34,7 +52,10 @@ def precompute_embeddings(config):
     existing_shards = list(shards_dir.glob("embeddings_*.npy"))
     if existing_shards:
         print(f"⚠️  Найдено {len(existing_shards)} существующих шардов.")
-        response = input("Удалить и пересоздать? (y/n): ").strip().lower()
+        response = os.environ.get("JEPA_FORCE_RECOMPUTE")
+        if response is None:
+            response = input("Удалить и пересоздать? (y/n): ").strip().lower() if sys.stdin.isatty() else "n"
+        response = response.strip().lower()
         if response == 'y':
             for f in shards_dir.glob("*.npy"):
                 f.unlink()
@@ -60,7 +81,7 @@ def precompute_embeddings(config):
     ort_session = ort.InferenceSession(
         os.path.join(config.model_path, onnx_files[0]),
         sess_options=sess_options,
-        providers=['CPUExecutionProvider']
+        providers=_onnx_providers()
     )
 
     expected_inputs = [inp.name for inp in ort_session.get_inputs()]
@@ -77,7 +98,7 @@ def precompute_embeddings(config):
     config_path = config.dataset_config.replace("-", "/") if config.dataset_config else ""
     parquet_files = [
         f for f in all_files
-        if f.endswith('.parquet') and (config_path in f or 'sample/' in f)
+        if f.endswith('.parquet') and config_path in f
     ]
     parquet_files = sorted(parquet_files)
 
@@ -88,16 +109,17 @@ def precompute_embeddings(config):
     files_to_process = parquet_files[:config.num_files_to_process]
     print(f"✅ Будет обработано файлов: {len(files_to_process)}")
 
-    temp_dl_dir = Path("/var/log/tmp_jepa/temp_downloads")
+    temp_dl_dir = Path(os.environ.get("JEPA_TMP_DIR", "./tmp_jepa/temp_downloads"))
     temp_dl_dir.mkdir(parents=True, exist_ok=True)
 
-    onnx_batch_size = 32
+    onnx_batch_size = int(os.environ.get("JEPA_ONNX_BATCH", "32"))
     current_shard_idx = 0
     emb_buffer = []
     mask_buffer = []
     total_processed = 0
     start_time = time.time()
 
+    file_idx = -1
     for file_idx, parquet_path in enumerate(files_to_process):
         file_processed = 0
         print(f"\n{'='*60}")
@@ -222,22 +244,9 @@ def precompute_embeddings(config):
         if config.delete_parquet_after:
             try:
                 os.remove(local_path)
-                try:
-                    os.removedirs(os.path.dirname(local_path))
-                except:
-                    pass
                 print(f"\n   🗑  Удалён parquet (освобождено {file_size_gb:.2f} GB)")
             except Exception as e:
                 print(f"\n   ⚠️  Не удалось удалить файл: {e}")
-
-            # 🔥 ИСПРАВЛЕНО: была опечатка p вместо f
-            hf_cache = Path.home() / ".cache" / "huggingface" / "hub"
-            if hf_cache.exists():
-                for p in hf_cache.glob("datasets--*"):
-                    try:
-                        shutil.rmtree(p)
-                    except:
-                        pass
 
         print(f"\n   ✅ Файл обработан: {file_processed} примеров")
 

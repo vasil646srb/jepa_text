@@ -5,6 +5,8 @@
 """
 import os
 import sys
+import re
+import argparse
 import torch
 import torch.nn.functional as F
 import numpy as np
@@ -20,14 +22,17 @@ from config import Config, DEVICE
 # ==========================================
 # КОНФИГУРАЦИЯ ЗАГРУЗКИ
 # ==========================================
-HF_REPO_ID = "vasil646/jepa_text"
-MODEL_PATH = "./bge-small-en-v1.5-onnx-Q"
+HF_REPO_ID = os.environ.get("JEPA_HF_REPO", "vasil646srb/jepa_text")
+_current_model_path = Path("models/current.txt")
+_configured_model_path = _current_model_path.read_text().strip() if _current_model_path.exists() else ""
+MODEL_PATH = _configured_model_path or "./bge-small-en-v1.5-onnx-Q"
 CHECKPOINTS_DIR = "./checkpoints"
+BASELINE_BGE = False
 
 # ==========================================
 # АВТОЗАГРУЗКА ВЕСОВ И МОДЕЛЕЙ
 # ==========================================
-def ensure_weights_available():
+def ensure_weights_available(require_checkpoint=True):
     """
     Проверяет наличие весов и базовой модели.
     Если отсутствуют локально - скачивает с HF Hub.
@@ -58,6 +63,15 @@ def ensure_weights_available():
                 print(f"❌ Критическая ошибка: не удалось загрузить базовую модель: {e2}")
                 sys.exit(1)
     
+    if not require_checkpoint:
+        return None
+
+    forced_checkpoint = os.environ.get("JEPA_CKPT")
+    if forced_checkpoint:
+        if not Path(forced_checkpoint).is_file():
+            raise FileNotFoundError(f"JEPA_CKPT не найден: {forced_checkpoint}")
+        return forced_checkpoint
+
     # 2. Проверка и загрузка чекпоинтов JEPA
     ckpt_dir = Path(CHECKPOINTS_DIR)
     local_checkpoints = sorted(ckpt_dir.glob("*.pt")) if ckpt_dir.exists() else []
@@ -86,8 +100,11 @@ def ensure_weights_available():
             print(f"   3. Или запустите обучение локально")
             sys.exit(1)
     
-    # Возвращаем самый свежий чекпоинт
-    latest = max(local_checkpoints, key=lambda p: p.stat().st_mtime)
+    def _step(path):
+        match = re.search(r"(\d+)", path.stem)
+        return int(match.group(1)) if match else -1
+
+    latest = max(local_checkpoints, key=_step)
     return str(latest)
 
 
@@ -96,15 +113,16 @@ def ensure_weights_available():
 # ==========================================
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
-# Автозагрузка весов
-CHECKPOINT_PATH = ensure_weights_available()
-print(f"🎯 Используется чекпоинт: {CHECKPOINT_PATH}")
-
 # ==========================================
 # ЗАГРУЗКА МОДЕЛЕЙ
 # ==========================================
 def load_models():
     print("🔄 Загрузка моделей...")
+    checkpoint_path = ensure_weights_available(require_checkpoint=not BASELINE_BGE)
+    if checkpoint_path:
+        print(f"🎯 Используется чекпоинт: {checkpoint_path}")
+    else:
+        print("🎯 Режим baseline: mean-pooled BGE")
     
     tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH)
     onnx_files = sorted([f for f in os.listdir(MODEL_PATH) if f.endswith('.onnx')])
@@ -124,6 +142,12 @@ def load_models():
         sess_options.intra_op_num_threads = NUM_CORES
         sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     
+    try:
+        if hasattr(ort, "preload_dlls"):
+            ort.preload_dlls()
+    except Exception:
+        pass
+
     ort_session = ort.InferenceSession(
         os.path.join(MODEL_PATH, onnx_files[0]),
         sess_options=sess_options,
@@ -137,11 +161,13 @@ def load_models():
         config.num_layers, config.nhead, config.max_seq_len
     ).to(DEVICE)
 
-    ckpt = torch.load(CHECKPOINT_PATH, map_location=DEVICE, weights_only=False)
-    encoder.load_state_dict(ckpt['context_encoder_state'])
-    encoder.eval()
+    ckpt = None
+    if checkpoint_path:
+        ckpt = torch.load(checkpoint_path, map_location=DEVICE, weights_only=False)
+        encoder.load_state_dict(ckpt['context_encoder_state'])
+        encoder.eval()
 
-    step_info = ckpt.get('global_step', ckpt.get('step', 'N/A'))
+    step_info = ckpt.get('global_step', ckpt.get('step', 'N/A')) if ckpt else "baseline"
     
     print(f"✅ ONNX модель: {onnx_files[0]}")
     print(f"✅ JEPA чекпоинт: шаг {step_info}")
@@ -178,6 +204,10 @@ def get_jepa_embeddings(texts, tokenizer, ort_session, expected_inputs, encoder,
         x, key_padding_mask = get_bge_embeddings(
             texts, tokenizer, ort_session, expected_inputs, config.max_seq_len
         )
+        if BASELINE_BGE:
+            valid = (~key_padding_mask).unsqueeze(-1).float()
+            pooled_repr = (x * valid).sum(dim=1) / valid.sum(dim=1).clamp(min=1)
+            return F.normalize(pooled_repr, p=2, dim=-1).numpy()
         x = x.to(DEVICE, non_blocking=True)
         key_padding_mask = key_padding_mask.to(DEVICE, non_blocking=True)
         _, pooled_repr = encoder(x, key_padding_mask)
@@ -411,6 +441,15 @@ def test_hierarchical_similarity(encoder, tokenizer, ort_session, expected_input
 # ГЛАВНАЯ ФУНКЦИЯ
 # ==========================================
 def main():
+    global BASELINE_BGE
+    parser = argparse.ArgumentParser(description="Evaluate Text-JEPA or BGE baseline")
+    parser.add_argument(
+        "--baseline-bge", action="store_true",
+        help="Run the same seven tasks on mean-pooled BGE embeddings"
+    )
+    args = parser.parse_args()
+    BASELINE_BGE = args.baseline_bge
+
     print("🚀 ТЕСТИРОВАНИЕ ОБУЧЕННОЙ TEXT-JEPA МОДЕЛИ")
     print("=" * 70)
     tokenizer, ort_session, expected_inputs, encoder, config = load_models()

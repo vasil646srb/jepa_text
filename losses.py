@@ -117,3 +117,52 @@ def update_ema(model, model_ema, tau):
 
 # Алиасы для обратной совместимости
 apply_random_block_mask = compute_mask_indices
+
+
+def variance_loss(x, gamma=1.0):
+    """VICReg variance hinge on the standard deviation of each dimension."""
+    x = x.float()
+    if x.size(0) < 2:
+        return x.new_zeros(())
+    std = torch.sqrt(x.var(dim=0) + 1e-6)
+    return F.relu(gamma - std).mean()
+
+
+def covariance_loss(x):
+    """VICReg off-diagonal covariance penalty, normalized by feature dimension."""
+    x = x.float()
+    n, d = x.shape
+    if n < 2:
+        return x.new_zeros(())
+    xc = x - x.mean(dim=0)
+    cov = (xc.T @ xc) / (n - 1)
+    eye = torch.eye(d, dtype=torch.bool, device=x.device)
+    return cov.pow(2).masked_fill(eye, 0.0).sum() / d
+
+
+def generate_multi_block_mask_gpu(batch_size, seq_len, key_padding_mask,
+                                  num_mask_blocks, block_size_range, device):
+    """Return a [B, L] bool mask, leaving padding and one valid token visible."""
+    valid = ~key_padding_mask.to(device=device, dtype=torch.bool)
+    valid_len = valid.sum(dim=1)
+    rank = valid.long().cumsum(dim=1) - 1
+    min_r, max_r = block_size_range
+    mask = torch.zeros(batch_size, seq_len, dtype=torch.bool, device=device)
+    for _ in range(num_mask_blocks):
+        ratio = min_r + (max_r - min_r) * torch.rand(batch_size, device=device)
+        block_len = (ratio * valid_len).long().clamp(min=1)
+        block_len = torch.minimum(block_len, (valid_len - 1).clamp(min=1))
+        max_start = (valid_len - block_len).clamp(min=0)
+        start = torch.minimum(
+            (torch.rand(batch_size, device=device) * (max_start + 1)).long(),
+            max_start
+        )
+        in_block = (
+            (rank >= start.unsqueeze(1))
+            & (rank < (start + block_len).unsqueeze(1))
+        )
+        mask |= valid & in_block
+    full = (mask.sum(dim=1) >= valid_len) & (valid_len > 1)
+    mask &= ~(full.unsqueeze(1) & valid & (rank == 0))
+    mask &= (valid_len > 1).unsqueeze(1)
+    return mask
