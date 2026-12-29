@@ -15,19 +15,20 @@ warnings.filterwarnings("ignore", message=".*nested tensors.*")
 warnings.filterwarnings("ignore", message=".*TracerWarning.*")
 
 # Автоматическое определение устройства
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+_default_dev = "cuda:0" if torch.cuda.is_available() else "cpu"
+DEVICE = torch.device(os.environ.get("JEPA_TRAIN_DEVICE", _default_dev))
 NUM_CORES = multiprocessing.cpu_count()
 
-if DEVICE.type == "cuda":
-    print(f"🔥 Обнаружена GPU: {torch.cuda.get_device_name(0)}")
-    print(f"   VRAM: {torch.cuda.get_device_properties(0).total_mem / 1e9:.1f} GB")
-    # На GPU используем medium для Tensor Cores
-    torch.set_float32_matmul_precision('medium')
-else:
-    print(f"🔥 GPU не найдена. Используем CPU ({NUM_CORES} потоков)")
-    torch.set_num_threads(NUM_CORES)
-    # На CPU используем high для AVX2/FMA
-    torch.set_float32_matmul_precision('high')
+
+def print_env_info():
+    if DEVICE.type == "cuda":
+        print(f"🔥 Обнаружена GPU: {torch.cuda.get_device_name(DEVICE)}")
+        print(f"   VRAM: {torch.cuda.get_device_properties(DEVICE).total_memory / 1e9:.1f} GB")
+        torch.set_float32_matmul_precision('medium')
+    else:
+        print(f"🔥 GPU не найдена. Используем CPU ({NUM_CORES} потоков)")
+        torch.set_num_threads(NUM_CORES)
+        torch.set_float32_matmul_precision('high')
 
 
 # ==========================================
@@ -49,6 +50,21 @@ class Config:
     warmup_steps = 1000
     weight_decay = 1e-4
     max_grad_norm = 1.0
+    use_amp = True
+    grad_accum_steps = 1
+    seed = 42
+
+    # Streaming / resume
+    steps_per_shard = 1000
+    resume_checkpoint = None
+
+    # EMA warmup
+    ema_warmup_steps = 500
+    ema_tau_min = 0.9
+
+    # Валидация
+    val_size = 2048
+    best_model_path = "./checkpoints/best_model.pt"
 
     # JEPA специфика
     ema_tau = 0.996
